@@ -13,6 +13,7 @@
 #include <primitives/transaction.h>
 #include <script/interpreter.h>
 #include <script/pqsb.h>
+#include <script/pqsb_prefilter.h>
 #include <script/pqsb_sign.h>
 #include <script/script.h>
 #include <test/util/json.h>
@@ -24,9 +25,11 @@
 #include <boost/test/unit_test.hpp>
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <ranges>
 #include <set>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -304,6 +307,92 @@ BOOST_AUTO_TEST_CASE(near_any)
                 BOOST_CHECK_EQUAL(pqsb::NearAny(sorted, value, bound), expected);
             }
         }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(prefilter_hashers)
+{
+    // A hasher computes the two signature hashes of the first position that the search computes without it, and
+    // the prefilter decides about a nonce as the search does, wherever the locktime lies in its block of the hash.
+    using Limbs = pqsb::Signer::Limbs;
+    const CKey cosigner{GenerateRandomKey()}, seed{GenerateRandomKey()};
+    std::vector<pqsb::Params> all_params;
+    // The size of the script sets where the locktime lies in the hash before the first OP_CODESEPARATOR, and the
+    // number of positions where it lies in the hash after it.
+    for (uint32_t positions{1}; positions <= 3; ++positions) {
+        for (uint32_t commitments{positions}; commitments <= pqsb::MAX_COMMITMENTS; ++commitments) all_params.push_back({positions, 0, commitments, pqsb::MAX_SIG_LEN});
+    }
+    for (uint32_t positions{1}; positions <= 12; ++positions) all_params.push_back({positions, 0, positions + 2, pqsb::MAX_SIG_LEN});
+    all_params.insert(all_params.end(), {pqsb::Params{9, 4, 79, 56}, pqsb::Params{8, 4, 110, 54}});
+
+    for (const pqsb::prefilter::Hasher* hasher : pqsb::prefilter::Hashers()) {
+        BOOST_TEST_MESSAGE("hasher " << hasher->name);
+        BOOST_REQUIRE(hasher->lanes >= 1 && hasher->lanes <= pqsb::prefilter::MAX_LANES);
+        const size_t lanes{hasher->lanes};
+        std::set<uint32_t> first_places, second_places;
+        size_t passed{0}, failed{0}, two_blocks{0}, shared_second{0};
+        for (const pqsb::Params& params : all_params) {
+            BOOST_REQUIRE(params.IsValid());
+            const pqsb::SecretKey key{params, seed};
+            const CTxOut spent{COIN, GetScriptForDestination(WitnessV0ScriptHash{pqsb::BuildScript({params, key.Commitments(), cosigner.GetPubKey()})})};
+            CMutableTransaction mtx;
+            mtx.vin.emplace_back(COutPoint{Txid::FromUint256(m_rng.rand256()), 1});
+            if (m_rng.randbool()) mtx.vin.emplace_back(COutPoint{Txid::FromUint256(m_rng.rand256()), 0}, CScript{}, CTxIn::MAX_SEQUENCE_NONFINAL);
+            mtx.vout.emplace_back(COIN - 1000, GetScriptForDestination(WitnessV0KeyHash{cosigner.GetPubKey()}));
+            const pqsb::Signer signer{key, cosigner, mtx, 0, spent, /*output_nonce=*/false, hasher};
+            const pqsb::Signer exact{key, cosigner, mtx, 0, spent, /*output_nonce=*/false};
+            BOOST_CHECK(signer.CheckHasher());
+            const auto midstates{signer.Prepare(CTxIn::SEQUENCE_LOCKTIME_DISABLE_FLAG | static_cast<uint32_t>(m_rng.randbits(31)))};
+            for (size_t i{0}; i < 2; ++i) {
+                const auto& tail{midstates.tails[i]};
+                // The byte of the block at which the locktime starts.
+                const uint32_t place{4 * static_cast<uint32_t>(std::ranges::find(tail.high, ~uint32_t{0}) - std::begin(tail.high)) + tail.shift / 8};
+                (i == 0 ? first_places : second_places).insert(place);
+                two_blocks += tail.count == 2;
+                shared_second += tail.shared_second;
+            }
+
+            for (int round{0}; round < 4; ++round) {
+                std::array<uint32_t, pqsb::prefilter::MAX_LANES> locktimes;
+                for (uint32_t& locktime : locktimes) locktime = round == 0 ? std::numeric_limits<uint32_t>::max() : m_rng.rand32();
+                std::array<Limbs, pqsb::prefilter::MAX_LANES> before, after;
+                std::array<bool, pqsb::prefilter::MAX_LANES> may_solve;
+                signer.FirstHashes(midstates, std::span{locktimes}.first(lanes), std::span{before}.first(lanes), std::span{after}.first(lanes));
+                signer.Prefilter(midstates, std::span{locktimes}.first(lanes), std::span{may_solve}.first(lanes));
+                for (size_t i{0}; i < lanes; ++i) {
+                    BOOST_CHECK(exact.FirstHashes(midstates, locktimes[i]) == std::pair(before[i], after[i]));
+                    // A nonce that solves the lock passes the prefilter.
+                    if (exact.Try(midstates, locktimes[i])) BOOST_CHECK(may_solve[i]);
+                    ++(may_solve[i] ? passed : failed);
+                }
+            }
+        }
+        // Every place of the locktime in a block came up, with one and with two blocks left to hash, and nonces
+        // on both sides of the test.
+        BOOST_CHECK_EQUAL(first_places.size(), 64U);
+        BOOST_CHECK_EQUAL(second_places.size(), 12U);
+        BOOST_CHECK(two_blocks > 0 && shared_second > 0 && shared_second < two_blocks);
+        BOOST_CHECK(passed > 100 && failed > 100);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(sign_prefiltered)
+{
+    // The search finds a signature with every hasher and without the prefilter.
+    const CKey cosigner{GenerateRandomKey()}, seed{GenerateRandomKey()};
+    const pqsb::Params params{9, 4, 79, 58};
+    const pqsb::SecretKey key{params, seed};
+    const CTxOut spent{COIN, GetScriptForDestination(WitnessV0ScriptHash{pqsb::BuildScript({params, key.Commitments(), cosigner.GetPubKey()})})};
+    std::vector<const pqsb::prefilter::Hasher*> hashers{pqsb::prefilter::Hashers()};
+    hashers.push_back(nullptr);
+    for (const pqsb::prefilter::Hasher* hasher : hashers) {
+        CMutableTransaction mtx;
+        mtx.vin.emplace_back(COutPoint{Txid::FromUint256(m_rng.rand256()), 1});
+        mtx.vout.emplace_back(COIN - 1000, GetScriptForDestination(WitnessV0KeyHash{cosigner.GetPubKey()}));
+        BOOST_REQUIRE(pqsb::Sign(key, cosigner, mtx, 0, spent, {.threads = 4, .output_nonce = false, .hasher = hasher}));
+        BOOST_CHECK(mtx.nLockTime >= LOCKTIME_THRESHOLD && mtx.nLockTime < LOCKTIME_THRESHOLD + (1U << pqsb::NONCE_LOCKTIME_BITS));
+        BOOST_CHECK(mtx.vin[0].nSequence >= CTxIn::SEQUENCE_LOCKTIME_DISABLE_FLAG && mtx.vin[0].nSequence < CTxIn::SEQUENCE_FINAL);
+        BOOST_CHECK(Verify(mtx, spent));
     }
 }
 
