@@ -96,6 +96,7 @@ ALWAYS_INLINE void Hash(const Tail& tail, const uint32_t* nonces, uint64_t* dige
 {
     static const uint32_t PADDING[8]{0x80000000, 0, 0, 0, 0, 0, 0, 256};
     uint32x4_t s0[N], s1[N], m[N][4], high[N], low[N];
+    PQSB_UNROLL
     for (int l{0}; l < N; ++l) {
         // The message has the nonce least significant byte first, and SHA-256 reads words most significant byte first.
         const uint32_t x{internal_bswap_32(nonces[l])};
@@ -103,6 +104,7 @@ ALWAYS_INLINE void Hash(const Tail& tail, const uint32_t* nonces, uint64_t* dige
         low[l] = vdupq_n_u32(tail.shift ? x << (32 - tail.shift) : 0);
         s0[l] = vld1q_u32(&tail.midstate[0]);
         s1[l] = vld1q_u32(&tail.midstate[4]);
+        PQSB_UNROLL
         for (int q{0}; q < 4; ++q) m[l][q] = TailWords(tail, q, high[l], low[l]);
     }
     Compress<N>(s0, s1, m);
